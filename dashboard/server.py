@@ -437,6 +437,37 @@ def dispatch(method, path, body, ctx):
                          "running_id": manager.busy()}
         return 200, {"job_id": job_id}
 
+    if method == "GET" and clean_path == "/api/evolve/status":
+        import self_evolve
+        return 200, self_evolve.status_report(root)
+
+    if method == "POST" and clean_path == "/api/evolve/step":
+        try:
+            payload = json.loads(body.decode("utf-8") if body else "{}")
+        except (ValueError, UnicodeDecodeError):
+            return 400, {"error": "invalid JSON body"}
+        if not isinstance(payload, dict):
+            return 400, {"error": "JSON object required"}
+        goal = str(payload.get("goal") or "").strip()
+        targets = payload.get("targets") or []
+        tier = str(payload.get("tier") or "meta").strip()
+        allow_trust = bool(payload.get("allow_trust_root", False))
+        test_modules = payload.get("tests") or []
+        max_rounds = max(1, min(int(payload.get("max_rounds") or 2), 4))
+        if not goal or not isinstance(targets, list) or not targets:
+            return 400, {"error": "goal and non-empty targets list are required"}
+        import self_evolve
+        try:
+            evolver = self_evolve.SelfEvolver(
+                repo_root=root, tier=tier, allow_trust_root=allow_trust
+            )
+            res = evolver.evolve(
+                goal, targets, test_modules=test_modules, max_rounds=max_rounds
+            )
+            return (200 if res.get("ok") else 422), res
+        except self_evolve.EvolutionError as exc:
+            return 403, {"error": str(exc)}
+
     agent = getattr(ctx, "agent", None)
     if agent is not None and clean_path.startswith("/api/agent/"):
         sub = clean_path[len("/api/agent/"):]

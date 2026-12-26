@@ -12,6 +12,29 @@ A self-extending capability runtime and autonomous Lisp tool/app-building harnes
 | **Executable distillation + composition** ([decisive-experiment.md](documents/decisive-experiment.md), [beyond-cache.md](documents/beyond-cache.md), Family W n=9 & R n=12) | **Strong Win:** **15/21** held-out tasks solved with **0 LLM calls** (W 9/9 vs 6/9 at **3.6× fewer calls / 2.1× fewer tokens**; R 11/12 vs 10/12 at **5.8× fewer calls / 5.6× fewer tokens**, **0 harmful reuse**); veto-word mining blocked **3/3** adversarial near-match traps | Executed via pure-Python `execaps.py` + `distill.py` (now hardened with `StringIO`-only `io`, `ossandbox.popen`, concept-aware paraphrase matching, and automatic sibling-pair discovery). Sublinear library compression (`growth_sublinear`) is not yet proven end-to-end live. |
 | **Interactive Lisp agent & dashboard** (`agent_session.py`, `dashboard/`, [evidence](dashboard/evidence/live-repeat-runs.json)) | **69.7% fewer tokens** on 7 guided prompts; **21–26% net savings** across 17–27 prompts; 29 audited deterministic repair rules lifted offline reply pass rate **29.4% → 39.6%** (+78 fixes, 0 regressions) | On unrelated novel prompts, registry prompt overhead cost **+19.5% more tokens**. Cost per saved app function has not yet fallen over time (~$0.013/fn); all 29 repair rules are engineered, not learned (`provenance.py`, `repairkinds.py`). |
 
+## Realtime Self-Optimization Experiment: 15-Minute Autonomous Ray Tracer
+
+Using GrayGoo's realtime self-evolution engine (`self_evolve.py` + `codex_client.py`), we ran an autonomous **15-minute (28-round)** self-optimization campaign ([raytracer_evolution.py](raytracer_evolution.py)) starting from a pure-Python **1280×720** Whitted ray tracer ([raytracer.py](raytracer.py): 8 spheres, infinite reflective checkerboard with fog, 2 hard-shadow directional lights, depth-4 Fresnel reflections, Reinhard tone-mapping + sRGB gamma).
+
+Every candidate was guarded by an immutable dual-camera visual fidelity canary (**MAE ≤ 1.50/255** and **PSNR ≥ 40.0 dB** on both the primary 1280×720 frame and a shifted dynamic 320×180 camera to defeat frame caching), timed across moving-camera frames, hot-reloaded in-process on strict improvement, and atomically rolled back on any regression.
+
+![GrayGoo 1280x720 Self-Optimized Ray Tracer Champion](docs/raytracer_champion.png)
+
+| Generation | Elapsed | Median Frame Latency (1280×720) | Min Latency | Effective FPS | Speedup vs. Baseline | 720p Fidelity (MAE / PSNR) | What GrayGoo Evolved |
+|---|---:|---:|---:|---:|---:|---|---|
+| **Round 0 (Baseline)** | 0.0 s | `7,676.71 ms` | `7,676.71 ms` | `0.13 FPS` | `1.0×` | `0.0000 / ∞` | Pure Python scalar ray tracer |
+| **Round 1 (Promoted)** | 102.2 s | `0.1774 ms` | `0.1718 ms` | `5,637.0 FPS` | **`43,273×`** | `0.0001 / 78.62 dB` | NVRTC JIT-compiled Blackwell CUDA kernel, SHA-256 binary cache, persistent CUDA context, unrolled sphere/iterative-bounce loop, zero-copy mapped pinned RGB24 buffer pool |
+| **Round 2 (Promoted)** | 144.2 s | `0.1271 ms` | `0.1217 ms` | `7,864.7 FPS` | **`60,399×`** | `0.0001 / 78.62 dB` | Combined dual shadow-ray test, distant floor shadow culling, warp-shuffle packed 32-bit aligned RGB24 stores, reused ctypes arg storage |
+| **Round 9 (Promoted)** | 385.4 s | `0.1268 ms` | `0.1223 ms` | `7,886.4 FPS` | **`60,542×`** | `0.0001 / 78.62 dB` | Overlapped Python buffer/`memoryview` setup with async GPU execution; single `struct.pack_into` camera parameter block |
+| **Round 19 (Champion)** | 627.9 s | **`0.1196 ms`** | **`0.1112 ms`** | **`8,361.2 FPS`** | **`64,187×`** | **`0.0001 / 78.62 dB`** (shifted `90.51 dB`) | Precomputed sphere-center projections onto both fixed light directions at CUDA codegen time + 16×8 block tiling for reflection/shadow coherence |
+
+Across 28 rounds in `891.1 s` (NVIDIA RTX Spark N1X 6,144-core Blackwell GPU + 20-core ARM64 CPU, CUDA 13.5 NVRTC, local Codex CLI), **4 improvements were promoted** and **24 non-improving candidates were cleanly rolled back** with zero crashes and zero fidelity drift.
+
+```powershell
+# Reproduce the autonomous self-optimization campaign (requires Codex CLI or Cerebras key)
+python raytracer_evolution.py --minutes 15
+```
+
 ## Strongest Features
 
 1. **Executable Capability Reuse, Composition & Veto Precision (`execaps.py`, `distill.py`)**

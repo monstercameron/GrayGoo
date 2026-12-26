@@ -17,4 +17,8 @@
   (:documentation "Agent-policy representation (retrieval, context, repair).")
   (:export #:policy-generation
            #:current-policy-generation
-           #:propose-policy-change))
+           #:policy-value
+           #:policy-snapshot
+           #:propose-policy-change
+           #:promote-policy-change
+           #:rollback-policy))
