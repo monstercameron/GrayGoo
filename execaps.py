@@ -511,7 +511,7 @@ class ExecCapability:
             return False
         words = _prompt_words(task)
         return any(
-            sig_word_hits((veto,), words)[veto] is not None
+            sig_word_hits((veto,), words, allow_synonyms=False)[veto] is not None
             for veto in self.veto_words)
 
     def applies_to(self, task, check_input, min_overlap=0.5):
@@ -753,41 +753,110 @@ _MIN_COVERAGE_WORDS = 3
 # shorter shared prefixes ("to"/"token", "in"/"input") are noise.
 _MIN_STEM_MATCH = 4
 
+# Curated, strictly scoped verb/domain synonym groups for paraphrase-tolerant
+# signature matching. Intentionally excludes:
+#   - polarity/mode modifiers ("identical", "exact", "whole", "uppercase",
+#     "semicolon", "null") so near-match/ADAPT traps (e.g. W-ADP-01 key-dedup
+#     vs whole-row dedup) never inflate overlap;
+#   - generic container nouns ("rows", "items", "objects", "records", "keys")
+#     so unrelated format converters (e.g. table-csv) never cross-fire on
+#     pagination or normalization tasks.
+_CONCEPT_GROUPS = (
+    frozenset({"csv", "comma", "spreadsheet"}),
+    frozenset({"date", "dates", "calendar", "timestamp", "timestamps"}),
+    frozenset({"iso", "yyyy", "canonical"}),
+    frozenset({"convert", "transform", "rewrite", "reformat", "standardize"}),
+    frozenset({"parse", "decode"}),
+    frozenset({"serialize", "export", "encode"}),
+    frozenset({"flatten", "unnest", "dotted", "dotpath"}),
+    frozenset({"dedup", "dedupe", "deduplicate"}),
+    frozenset({"strip", "trim"}),
+    frozenset({"whitespace", "spaces"}),
+    frozenset({"lowercase", "downcase", "foldcase"}),
+    frozenset({"normalize", "canonicalize", "sanitize"}),
+    frozenset({"paginate", "paged", "chunks", "batches"}),
+    frozenset({"collect", "gather"}),
+    frozenset({"retry", "retries", "backoff"}),
+    frozenset({"ratelimit", "throttle", "limiter"}),
+    frozenset({"auth", "expiry", "expiration", "freshness"}),
+)
 
-def sig_word_hits(keywords, words):
+_WORD_TO_CONCEPT = {}
+for _cid, _group in enumerate(_CONCEPT_GROUPS):
+    for _term in _group:
+        _WORD_TO_CONCEPT[_term] = _cid
+
+
+def _concept_id(word):
+    """Map WORD to its concept group id, or None when ungrouped."""
+    cid = _WORD_TO_CONCEPT.get(word)
+    if cid is not None:
+        return cid
+    if len(word) >= _MIN_STEM_MATCH:
+        for term, group_id in _WORD_TO_CONCEPT.items():
+            short, long = ((term, word) if len(term) <= len(word)
+                           else (word, term))
+            if len(short) >= _MIN_STEM_MATCH and long.startswith(short):
+                return group_id
+    return None
+
+
+def sig_word_hits(keywords, words, *, allow_synonyms=True):
     """Map each signature keyword to its matched prompt word (or None).
 
-    Matching is inflection-tolerant: a keyword hits when it equals a
-    prompt word or shares a common stem of >= 4 chars via prefix
-    (``duplicates`` ~ ``duplicate``, ``dedupe`` ~ ``dedup``,
-    ``keeping`` ~ ``keep``). Learned signatures legitimately inflect
-    exposure wording, so exact-token matching would silently drop
-    transfer retrieval; the stem floor keeps short-word collisions
-    (``in``/``input``, ``to``/``token``) from counting as evidence.
+    Matching priority:
+    1. Exact token match.
+    2. Inflection-tolerant common prefix of >= 4 chars (``duplicates`` ~
+       ``duplicate``, ``dedupe`` ~ ``dedup``).
+    3. When ``allow_synonyms`` is True (default), curated domain-synonym
+       match with **1-to-1 prompt-word consumption** (a prompt word already
+       used by an exact/stem/earlier synonym hit cannot double-count a
+       second signature keyword). Vetoes pass ``allow_synonyms=False``.
     """
     words = set(words)
+    sorted_words = sorted(words)
     hits = {}
+    used_words = set()
+    # Pass 1: exact and prefix-stem matches.
     for keyword in keywords:
         hit = None
         if keyword in words:
             hit = keyword
         else:
-            for word in sorted(words):
+            for word in sorted_words:
                 short, long = ((keyword, word) if len(keyword) <= len(word)
                                else (word, keyword))
                 if len(short) >= _MIN_STEM_MATCH and long.startswith(short):
                     hit = word
                     break
         hits[keyword] = hit
+        if hit is not None:
+            used_words.add(hit)
+    # Pass 2: 1-to-1 curated synonym matches on remaining unmatched keywords
+    # using only unconsumed prompt words (prevents single-word double-counting).
+    if allow_synonyms:
+        for keyword in keywords:
+            if hits[keyword] is not None:
+                continue
+            kw_cid = _concept_id(keyword)
+            if kw_cid is None:
+                continue
+            for word in sorted_words:
+                if word in used_words:
+                    continue
+                if _concept_id(word) == kw_cid:
+                    hits[keyword] = word
+                    used_words.add(word)
+                    break
     return hits
 
 
-def sig_overlap(keywords, words):
+def sig_overlap(keywords, words, *, allow_synonyms=True):
     """Fraction of signature keywords with a prompt-word hit."""
     keywords = tuple(keywords)
     if not keywords:
         return 0.0
-    hits = sig_word_hits(keywords, words)
+    hits = sig_word_hits(keywords, words, allow_synonyms=allow_synonyms)
     return sum(1 for keyword in keywords
                if hits[keyword] is not None) / len(keywords)
 
@@ -798,14 +867,21 @@ def _prompt_words(task):
 
 
 def infer_output_types(task):
-    """Data types the task prompt demands AFTER the word "output".
+    """Data types the task prompt demands AFTER the output clause cue.
 
-    Empty set when the prompt has no output section (caller then
-    relies on trial execution alone, ranked below type-matched plans).
+    Prefers ``output``; falls back to ``return`` / ``produce`` / ``emit``
+    when no ``output`` clause appears. Empty set when none is present
+    (caller then relies on trial execution alone, ranked below type-matched
+    plans).
     """
     prompt = str(task.get("prompt", "")).lower()
-    _, sep, after = prompt.partition("output")
-    if not sep:
+    after = ""
+    for cue in ("output", "return", "produce", "emit"):
+        _, sep, tail = prompt.partition(cue)
+        if sep:
+            after = tail
+            break
+    if not after:
         return frozenset()
     flat = re.sub(r"\s+", " ", after)
     out = set()

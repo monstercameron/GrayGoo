@@ -1,21 +1,25 @@
-"""Interactive agent session: prompt -> model -> Lisp tool -> REPL rehearsal.
+"""Interactive agent session: prompt -> model -> Lisp tool -> verified runtime.
 
 One user prompt becomes one session. The model sees the goal plus the
 persistent tool registry (``artifacts/agent/tools.json``) and answers with
-JSON, either ``use`` (call an existing tool) or ``build`` (define a new
-Lisp tool with tests). Builds go through the real gates -- risk
-classification and ``pipeline.run_candidate`` over ``workers.run_lisp`` --
-with at most one repair round. A passing build is registered, so later
-prompts load it into the REPL prelude and can compose it.
+JSON: ``use`` (call an existing tool), ``build`` (define a new Lisp tool
+with tests), or ``plan`` (build a multi-function tool or web/CLI app).
+Builds pass through deterministic gates -- static purity/trust lint
+(``lispstyle.py``), risk classification (``risk.py``), and isolated SBCL
+rehearsal (warm tamper-evident ``lispserver.py`` or fresh ``workers.py``,
+both started behind the fail-closed OS sandbox ``ossandbox.py``) -- plus
+independent verification (``oracle.py``, ``qualify.py``, ``acceptance.py``,
+``requirements.py``, ``interfaces.py``, and guarded rollback on regression).
 
 Every step is emitted as an event dict (also appended to a JSONL file) so
-a UI can render the session as it happens. Event ``kind`` values: goal,
-registry, model_call, model_reply, decision, repl, verdict, repair,
-promoted, result, error, done.
+the dashboard UI can render the session live. Event ``kind`` values include:
+goal, registry, model_call, model_reply, decision, repl, verdict, repair,
+promoted, qualification, result, error, done.
 
-Honest limits: each REPL eval is a fresh SBCL process that replays the
-registry as a prelude (no long-lived image yet), and worker isolation is
-process-level only (documents/adversarial-report.md).
+Honest limits: ``ossandbox.py`` enforces Win32 Job Objects, Low Integrity,
+and explicit handle lists on Windows (fail-closed by default), while outbound
+network, Medium-integrity reads, and Linux OS containment remain explicitly
+listed in ``ossandbox.NOT_ENFORCED`` (see ``documents/adversarial-report.md``).
 """
 
 from __future__ import annotations
@@ -670,6 +674,11 @@ class ToolRegistry:
             tool = dict(tool)
             if self.mode:
                 tool["mode"] = self.mode
+            if tool.get("call") and tool.get("prompts"):
+                pc = dict(tool.get("prompt_calls") or {})
+                for p in tool.get("prompts") or ():
+                    pc.setdefault(normalize_prompt(p), tool["call"])
+                tool["prompt_calls"] = pc
             tools = [t for t in self._raw()
                      if not (t.get("name") == tool["name"] and self._mine(t))]
             tool.pop("retired", None)
@@ -683,8 +692,15 @@ class ToolRegistry:
             for t in tools:
                 if t.get("name") == name and self._mine(t):
                     if prompt and call:
-                        t["prompts"] = sorted(set(t.get("prompts", []))
-                                              | {normalize_prompt(prompt)})
+                        key = normalize_prompt(prompt)
+                        pc = dict(t.get("prompt_calls") or {})
+                        old_call = t.get("call")
+                        if old_call:
+                            for existing in t.get("prompts") or ():
+                                pc.setdefault(normalize_prompt(existing), old_call)
+                        t["prompts"] = sorted(set(t.get("prompts", [])) | {key})
+                        pc[key] = call
+                        t["prompt_calls"] = pc
                         t["call"] = call
                     t["uses"] = t.get("uses", 0) + 1
             self._write(tools)
@@ -695,9 +711,16 @@ class ToolRegistry:
         with self._lock:
             tools, changed = self._raw(), False
             for t in tools:
-                if self._mine(t) and key in (t.get("prompts") or []):
-                    t["prompts"] = [p for p in t["prompts"] if p != key]
-                    changed = True
+                if self._mine(t):
+                    prompts = t.get("prompts") or []
+                    pc = t.get("prompt_calls") or {}
+                    if key in prompts or key in pc:
+                        t["prompts"] = [p for p in prompts if p != key]
+                        if key in pc:
+                            pc = dict(pc)
+                            pc.pop(key, None)
+                            t["prompt_calls"] = pc
+                        changed = True
             if changed:
                 self._write(tools)
         return changed
@@ -705,6 +728,11 @@ class ToolRegistry:
     def find_cached(self, prompt):
         key = normalize_prompt(prompt)
         for t in self.load():
+            pc = t.get("prompt_calls") or {}
+            if key in pc and pc[key]:
+                out = dict(t)
+                out["call"] = pc[key]
+                return out
             if key in t.get("prompts", []) and t.get("call"):
                 return t
         return None
@@ -738,30 +766,63 @@ class ToolRegistry:
 def live_status():
     """Whether live mode can run, with a reason when it cannot.
 
-    Never reads or returns the key value, only whether one is present.
+    Supports Cerebras (default when ``CEREBRAS_API_KEY`` + ``openai`` are
+    present) and the local Codex CLI (selected via ``GRAYGOO_PROVIDER=codex``
+    or automatically when Cerebras is unavailable and ``codex`` is installed).
+    Never reads or returns any API key value.
     """
     import importlib.util
     import os
+    provider = (os.environ.get("GRAYGOO_PROVIDER") or "").strip().lower()
+
+    def _codex_ok():
+        try:
+            import codex_client
+            ok, info = codex_client.available()
+            if ok:
+                return {"available": True, "reason": "", "provider": "codex",
+                        "model": "%s (Codex CLI)" % (codex_client.DEFAULT_MODEL or "codex-cli"),
+                        "exe": info}
+            return {"available": False, "reason": info, "provider": "codex"}
+        except Exception as exc:  # noqa: BLE001
+            return {"available": False, "reason": str(exc), "provider": "codex"}
+
+    if provider == "codex":
+        return _codex_ok()
+
+    missing_mod = None
     for mod in ("openai", "dotenv"):
         if importlib.util.find_spec(mod) is None:
-            return {"available": False, "reason":
-                    "Python module '%s' missing: start the dashboard with "
-                    "`uv run python dashboard/server.py`" % mod}
-    has_key = bool(os.environ.get("CEREBRAS_API_KEY")
-                   or os.environ.get("CEREBRAS"))
-    if not has_key:
-        try:
-            for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines():
-                name = line.split("=", 1)[0].strip().upper()
-                if name in ("CEREBRAS_API_KEY", "CEREBRAS") and "=" in line \
-                        and line.split("=", 1)[1].strip():
-                    has_key = True
-        except OSError:
-            pass
-    if not has_key:
-        return {"available": False,
-                "reason": "no CEREBRAS_API_KEY in the environment or .env"}
-    return {"available": True, "reason": "", "model": "qwen-3.8-27b (Cerebras)"}
+            missing_mod = mod
+            break
+    has_key = False
+    if missing_mod is None:
+        has_key = bool(os.environ.get("CEREBRAS_API_KEY")
+                       or os.environ.get("CEREBRAS"))
+        if not has_key:
+            try:
+                for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines():
+                    name = line.split("=", 1)[0].strip().upper()
+                    if name in ("CEREBRAS_API_KEY", "CEREBRAS") and "=" in line \
+                            and line.split("=", 1)[1].strip():
+                        has_key = True
+            except OSError:
+                pass
+    if missing_mod is None and has_key:
+        return {"available": True, "reason": "", "provider": "cerebras",
+                "model": "qwen-3.8-27b (Cerebras)"}
+
+    if provider != "cerebras":
+        codex_st = _codex_ok()
+        if codex_st["available"]:
+            return codex_st
+
+    if missing_mod is not None:
+        return {"available": False, "reason":
+                "Python module '%s' missing: start the dashboard with "
+                "`uv run python dashboard/server.py` (or install codex CLI)" % missing_mod}
+    return {"available": False,
+            "reason": "no CEREBRAS_API_KEY in the environment or .env"}
 
 
 _TEMP = threading.local()     # per-thread sampling temperature override
@@ -817,14 +878,17 @@ def live_generate(system, user):
     status = live_status()
     if not status["available"]:
         raise RuntimeError("live mode unavailable: " + status["reason"])
-    import cerebras_client
+    if status.get("provider") == "codex":
+        import codex_client as backend_client
+    else:
+        import cerebras_client as backend_client
     temp = getattr(_TEMP, "value", None)
     temp = BASE_TEMPERATURE if temp is None else temp
 
     def call(effort, max_tokens, timeout=CALL_TIMEOUT_S, tries=None):
         # max_retries=0: the gate has to see every 429, not the SDK's silent retries
         shown = getattr(_TEMP, "images", None)
-        return _with_retry(lambda: cerebras_client.generate(
+        return _with_retry(lambda: backend_client.generate(
             user, system=system, max_tokens=max_tokens, temperature=temp,
             reasoning_effort=effort, timeout=timeout, max_retries=0,
             **({"images": shown} if shown else {})), tries=tries)
@@ -2329,6 +2393,8 @@ class Session:
 
     # -- events ---------------------------------------------------------
     def emit(self, kind, **data):
+        if getattr(self._tl, "quiet", False):
+            return None
         lane = getattr(self._tl, "lane", None)
         if lane and "lane" not in data:
             data["lane"] = lane       # which concurrently built function this is about
@@ -4154,7 +4220,9 @@ class Session:
                 return
             before, snapshot = self._app_score(), self.registry.snapshot()
             retired = self.registry.retire(gone)
-            said, self.emit = self._qual_said, (lambda *args, **kwargs: None)   # a check of our own: not news
+            said = self._qual_said
+            prev_quiet = getattr(self._tl, "quiet", False)
+            self._tl.quiet = True          # a check of our own: not news
             try:
                 self._smoke()
                 after = self._app_score()
@@ -4163,7 +4231,7 @@ class Session:
                     self._smoke()
                     return
             finally:
-                del self.emit
+                self._tl.quiet = prev_quiet
                 self._qual_said = said
             if retired:
                 self.emit("retired", orphans=True,
@@ -4313,52 +4381,12 @@ class Session:
 
     def _check_requirements(self):
         """Run the user's own requirements against the finished app, as written."""
-        import mount                               # mount imports this module
         import requirements
         text = self.requirements_text or ""
         if not text.strip():
             self._reqs = None
             return
-        reqs, errors = requirements.parse(text)
-        folders = []
-
-        def fresh_app():
-            folder = Path(tempfile.mkdtemp(prefix="gg-req-"))
-            folders.append(folder)
-            return mount.MountedApp(self.registry, mount.StateStore(folder / "state.sqlite"),
-                                    run_lisp=self.worker_fn)
-
-        def fresh_command():
-            app = fresh_app()
-
-            def run_words(words):
-                out = app.run_command(list(words))
-                if not out.get("ok"):
-                    raise RuntimeError(out.get("error") or "the command failed")
-                return out.get("output") or ""
-            return run_words
-        prelude = self.registry.prelude()
-        saved = {t["name"] for t in self.registry.load()}
-
-        def fresh_call():
-            def evaluate(form):
-                problem = safe_call_check(form, saved)
-                if problem:
-                    raise RuntimeError("not a call of a saved function: %s" % problem)
-                env = self.worker_fn("%s\n%s" % (prelude, form) if prelude else form)
-                if not env.get("ok"):
-                    raise RuntimeError(" ".join(str(env.get("error") or "the call failed").split())[:300])
-                return str(env.get("return_value") or "")
-            return evaluate
-        names = {t["name"] for t in self.registry.load()}
-        try:
-            results = requirements.run(
-                reqs, app=fresh_app if "handle-request" in names else None,
-                command=fresh_command if "handle-command" in names else None,
-                call=fresh_call if names else None)
-        finally:
-            for folder in folders:
-                shutil.rmtree(folder, ignore_errors=True)
+        results, errors = self._run_lines(text)
         self._reqs = {"fingerprint": requirements.fingerprint(text), "results": results,
                       "summary": requirements.summarize(results), "errors": errors[:10]}
         self.emit("requirements", fingerprint=self._reqs["fingerprint"], results=results,

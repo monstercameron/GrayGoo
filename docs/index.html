@@ -78,16 +78,18 @@
 <div class="wrap">
 
 <header class="site">
-  <h1>Self-Evolving Lisp Runtime</h1>
-  <p class="lede">A persistent Common Lisp system that turns expensive model reasoning into tested,
-  reusable executable capabilities — so future tasks in the same domain need progressively less
-  inference. This page states the research thesis and the benchmarks that would confirm or refute it.</p>
+  <h1>GrayGoo — Verified Executable Capabilities</h1>
+  <p class="lede">Replacing repeated LLM reasoning with independently verified, sandboxed
+  executable capabilities — where the harness, not the model, declares correctness,
+  provenance, and promotion. This page states the sharpened thesis, measured results
+  (both wins and honest nulls), trust architecture, and open milestones.</p>
   <nav class="toc" aria-label="Sections">
     <a href="#thesis">1 · Thesis</a>
-    <a href="#benchmarks">2 · Benchmarks</a>
-    <a href="#architecture">3 · Architecture snapshot</a>
-    <a href="#roadmap">4 · Roadmap snapshot</a>
-    <a href="#learning">5 · Learning memory</a>
+    <a href="#results">2 · Measured results</a>
+    <a href="#benchmarks">3 · Benchmarks</a>
+    <a href="#architecture">4 · Architecture &amp; sandbox</a>
+    <a href="#roadmap">5 · Roadmap</a>
+    <a href="#learning">6 · Learning memory</a>
   </nav>
 </header>
 
@@ -154,8 +156,35 @@ mature domain: capabilities dominate, LLM handles novelty only</pre>
   before they become canonical (plan.md §1, §4.1–4.2).</p>
 </section>
 
+<section id="results">
+  <h2><span class="num">2</span>Measured results (wins &amp; honest nulls)</h2>
+  <p>Every arm is evaluated against a no-memory control with explicit falsification criteria.
+  Null results are kept alongside wins so architectural lessons are not hidden:</p>
+  <table>
+    <tr><th>Experiment</th><th>Outcome</th><th>Measured Numbers</th><th>Honest Scope &amp; Caveat</th></tr>
+    <tr>
+      <td><strong>Phase I: Prompt-only memory</strong><br>Family A (16 held-out transfer tasks)</td>
+      <td><strong>Null / Gate Closed</strong></td>
+      <td>A 11/16 · B (text) 12/16 · D (dual) 12/16<br>+65% to +135% tokens/task</td>
+      <td>Prompt-injected text/lesson memory moved only 1/16 tasks; starving retrieval (Diet-B) caused regressions before breaking even.</td>
+    </tr>
+    <tr>
+      <td><strong>Phase II: Executable reuse &amp; composition</strong><br>Family W (n=9) &amp; Family R (n=12)</td>
+      <td><strong>Strong Win</strong></td>
+      <td><strong>15/21</strong> held-out tasks at <strong>0 LLM calls</strong><br>W: 9/9 vs 6/9 (<strong>3.6×</strong> fewer calls, <strong>2.1×</strong> fewer tokens)<br>R: 11/12 vs 10/12 (<strong>5.8×</strong> fewer calls, <strong>5.6×</strong> fewer tokens)<br><strong>0 harmful reuse</strong>; 3/3 adversarial traps vetoed</td>
+      <td>Executed in pure Python (<code>execaps.py</code> / <code>distill.py</code>), not yet wired through SBCL. Sublinear library compression (<code>growth_sublinear</code>) remains open; sibling-pair discovery is now automated offline.</td>
+    </tr>
+    <tr>
+      <td><strong>Phase III: Interactive Lisp agent</strong><br><code>agent_session.py</code> + <code>dashboard/</code></td>
+      <td><strong>Mixed / Instrumented</strong></td>
+      <td><strong>69.7%</strong> fewer tokens on 7 guided prompts; <strong>21–26%</strong> net savings across 17–27 prompts; 29 deterministic repair rules lifted offline reply pass rate <strong>29.4% → 39.6%</strong></td>
+      <td>Unrelated novel prompts paid +19.5% registry overhead; $/function (~$0.013) has not fallen over time; all 29 repair rules are hand-written (audited by <code>provenance.py</code> / <code>repairkinds.py</code>).</td>
+    </tr>
+  </table>
+</section>
+
 <section id="benchmarks">
-  <h2><span class="num">2</span>Benchmarks</h2>
+  <h2><span class="num">3</span>Benchmarks</h2>
   <p>Each family ships with exposure tasks, unseen transfer tasks, adversarial transforms, and
   long-term replay tasks. Work starts with Family A (parsing / data transformation), 20–50 related
   tasks, with a no-learning baseline established first.</p>
@@ -227,7 +256,16 @@ mature domain: capabilities dominate, LLM handles novelty only</pre>
 </section>
 
 <section id="architecture">
-  <h2><span class="num">3</span>Architecture snapshot</h2>
+  <h2><span class="num">4</span>Architecture &amp; sandbox</h2>
+  <p>Implementation reality: GrayGoo currently runs a <strong>Python control plane</strong>
+  (<code>agent_session.py</code>, <code>dashboard/server.py</code>, <code>qualify.py</code>,
+  <code>acceptance.py</code>) driving <strong>sandboxed SBCL workers</strong>
+  (<code>lispserver.py</code>, <code>workers.py</code>), alongside the pure-Python
+  executable-reuse benchmark engine (<code>execaps.py</code>, <code>distill.py</code>) and the
+  Common Lisp ASDF reference kernel (<code>graygoo.asd</code>, <code>src/</code>). On Windows,
+  <code>ossandbox.py</code> enforces fail-closed Win32 Job Objects, Low Integrity tokens, and
+  explicit handle lists; outbound network blocking (AppContainer), Medium-integrity reads, and
+  Linux OS sandboxing remain explicitly un-enforced (<code>ossandbox.NOT_ENFORCED</code>).</p>
 
   <h3>Trust domains (plan.md §6)</h3>
   <dl class="domains">
@@ -259,7 +297,7 @@ mature domain: capabilities dominate, LLM handles novelty only</pre>
 </section>
 
 <section id="roadmap">
-  <h2><span class="num">4</span>Roadmap snapshot</h2>
+  <h2><span class="num">5</span>Roadmap</h2>
 
   <h3>Phases (plan.md §78)</h3>
   <table>
@@ -298,7 +336,7 @@ mature domain: capabilities dominate, LLM handles novelty only</pre>
 </section>
 
 <section id="learning">
-  <h2><span class="num">5</span>Learning memory</h2>
+  <h2><span class="num">6</span>Learning memory</h2>
   <p>Beside executable capability memory ("what to run"), an advisory learning layer captures
   developer experience: <em>how to reason</em>. Capability learning reduces how much work the model
   must perform; lesson learning makes the remaining work more effective (memory.md §36). A heuristic

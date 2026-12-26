@@ -23,8 +23,20 @@
    :token-delta (or token-delta 0)
    :severe-regressions (or severe-regressions 0)))
 
-(defun transfer-green-p (evidence &key (min-reuse 3))
-  "Return true when EVIDENCE satisfies the transfer gate: at least
-MIN-REUSE independent reuses and zero severe regressions."
-  (and (>= (transfer-evidence-reuse-count evidence) min-reuse)
-       (zerop (transfer-evidence-severe-regressions evidence))))
+(defun transfer-green-p (evidence &key (min-reuse 3)
+                                       (min-success-delta 0)
+                                       (max-token-delta 0))
+  "Return true when EVIDENCE satisfies the transfer gate (plan.md §29-30,
+issues.md #41): at least MIN-REUSE independent reuses, zero severe
+regressions, non-regressing held-out success (SUCCESS-DELTA >= MIN-SUCCESS-DELTA),
+and non-increasing inference cost (TOKEN-DELTA <= MAX-TOKEN-DELTA) with at
+least one strict improvement (positive success delta OR negative token delta)."
+  (let ((reuses (transfer-evidence-reuse-count evidence))
+        (s-delta (transfer-evidence-success-delta evidence))
+        (t-delta (transfer-evidence-token-delta evidence))
+        (regressions (transfer-evidence-severe-regressions evidence)))
+    (and (>= reuses min-reuse)
+         (zerop regressions)
+         (>= s-delta min-success-delta)
+         (<= t-delta max-token-delta)
+         (or (> s-delta 0) (< t-delta 0)))))

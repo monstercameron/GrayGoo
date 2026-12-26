@@ -51,9 +51,15 @@ class CollectTest(unittest.TestCase):
         self.assertNotIn(key, blob)
 
     def test_sandbox_section_is_honest(self):
+        import ossandbox
         sandbox = manifest.collect_manifest()["sandbox"]
-        self.assertFalse(sandbox["os_enforcement"])
+        avail, _ = ossandbox.available()
+        expected = bool(avail and ossandbox.status()["enabled"])
+        self.assertEqual(sandbox["os_enforcement"], expected)
+        self.assertEqual(sandbox["job_objects"], expected)
         self.assertTrue(sandbox["same_user"])
+        self.assertFalse(sandbox["containers"])
+        self.assertTrue(sandbox["not_enforced"])
         self.assertIn("sandbox.py prelude deny", sandbox["layers"])
 
 

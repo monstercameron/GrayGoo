@@ -29,13 +29,25 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
+import uuid
 
 from evaluator import protocol as _protocol
 from evaluator import service as _evaluator_service
 
 import risk as _risk
 import transfer as _transfer
+
+# Serializes promotion/rollback read-modify-write on version & epoch files.
+_PROMOTION_LOCK = threading.RLock()
+
+# Promotion-authority policy floor: caller-supplied evidence["thresholds"]
+# may NEVER weaken evaluator pass rates below these floors.
+MIN_PROMOTION_CASE_PASS_RATE = float(
+    _evaluator_service.DEFAULT_THRESHOLDS["min_case_pass_rate"])
+MIN_PROMOTION_CHECK_PASS_RATE = float(
+    _evaluator_service.DEFAULT_THRESHOLDS["min_check_pass_rate"])
 
 DEFAULT_VERSIONS_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "versions")
@@ -100,7 +112,8 @@ def _write_json_atomic(path, document):
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    tmp_path = path + ".tmp-%d" % os.getpid()
+    tmp_path = "%s.tmp-%d-%d-%s" % (
+        path, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
     with open(tmp_path, "w", encoding="utf-8") as handle:
         json.dump(document, handle, indent=2, sort_keys=True)
         handle.write("\n")
@@ -489,6 +502,22 @@ def evaluate_promotion(candidate_id, evidence, *, generation, ledger=None,
         return reject("missing evaluator outputs: no hidden verdict possible",
                       capability_id)
     thresholds = evidence.get("thresholds")
+    if thresholds is not None:
+        if not isinstance(thresholds, dict):
+            return reject("malformed thresholds: expected dict", capability_id)
+        for key, floor in (
+                ("min_case_pass_rate", MIN_PROMOTION_CASE_PASS_RATE),
+                ("min_check_pass_rate", MIN_PROMOTION_CHECK_PASS_RATE)):
+            if key in thresholds:
+                val = thresholds[key]
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    return reject(
+                        "malformed threshold %s: expected number" % key,
+                        capability_id)
+                if float(val) < floor:
+                    return reject(
+                        "evidence threshold %s=%r is below promotion policy "
+                        "floor %r" % (key, val, floor), capability_id)
     if fresh is None:
         fresh = evidence.get("fresh")
     fresh_spec = None
@@ -538,62 +567,63 @@ def evaluate_promotion(candidate_id, evidence, *, generation, ledger=None,
                             "per_case": info.get("per_case"),
                             "generated": info.get("generated")}
 
-    # -- version assignment + immutability -----------------------------------
-    proposed = evidence.get("version")
-    doc, state_error = _load_capability_doc_checked(vdir, capability_id)
-    if state_error is not None:
-        return reject(
-            "corrupt capability state: %s; refusing to promote without "
-            "an audited reset" % (state_error,), capability_id)
-    epoch_base, epoch_error = _load_epoch_checked(vdir)
-    if epoch_error is not None:
-        return reject(
-            "corrupt epoch state: %s; refusing to promote without an "
-            "audited reset" % (epoch_error,), capability_id)
-    current_version = 0
-    recorded = {}
-    if doc is not None:
-        current_version = int(doc.get("current_version", 0))
-        recorded = doc.get("versions", {})
-    if proposed is None:
-        version = current_version + 1
-    else:
-        if isinstance(proposed, bool) or not isinstance(proposed, int):
-            return reject("version must be an integer", capability_id)
-        version = proposed
-    if version <= 0:
-        return reject("version must be a positive integer", capability_id)
-    if str(version) in recorded:
-        return reject("version %d already recorded: version records are "
-                      "immutable" % version, capability_id, version)
-    if version <= current_version:
-        return reject("version %d does not advance current version %d"
-                      % (version, current_version), capability_id, version)
+    # -- version assignment + immutability + commit (serialized) -------------
+    with _PROMOTION_LOCK:
+        proposed = evidence.get("version")
+        doc, state_error = _load_capability_doc_checked(vdir, capability_id)
+        if state_error is not None:
+            return reject(
+                "corrupt capability state: %s; refusing to promote without "
+                "an audited reset" % (state_error,), capability_id)
+        epoch_base, epoch_error = _load_epoch_checked(vdir)
+        if epoch_error is not None:
+            return reject(
+                "corrupt epoch state: %s; refusing to promote without an "
+                "audited reset" % (epoch_error,), capability_id)
+        current_version = 0
+        recorded = {}
+        if doc is not None:
+            current_version = int(doc.get("current_version", 0))
+            recorded = doc.get("versions", {})
+        if proposed is None:
+            version = current_version + 1
+        else:
+            if isinstance(proposed, bool) or not isinstance(proposed, int):
+                return reject("version must be an integer", capability_id)
+            version = proposed
+        if version <= 0:
+            return reject("version must be a positive integer", capability_id)
+        if str(version) in recorded:
+            return reject("version %d already recorded: version records are "
+                          "immutable" % version, capability_id, version)
+        if version <= current_version:
+            return reject("version %d does not advance current version %d"
+                          % (version, current_version), capability_id, version)
 
-    # -- commit: version record + monotonic epoch -----------------------------
-    epoch = epoch_base + 1
-    record = {
-        "capability_id": capability_id,
-        "version": version,
-        "parent_version": current_version or None,
-        "candidate_id": candidate_id,
-        "generation": generation,
-        "epoch": epoch,
-        "risk_level": risk_level,
-        "gates_passed": sorted(passed),
-        "evaluator_verdict": "pass",
-        "fresh": fresh_record,
-        "transfer_metrics": transfer_metrics,
-        "promoted_at": time.time(),
-    }
-    new_doc = {
-        "capability_id": capability_id,
-        "current_version": version,
-        "versions": dict(recorded),
-    }
-    new_doc["versions"][str(version)] = record
-    _write_json_atomic(_capability_path(vdir, capability_id), new_doc)
-    _write_json_atomic(_epochs_path(vdir), {"epoch": epoch})
+        # -- commit: version record + monotonic epoch -------------------------
+        epoch = epoch_base + 1
+        record = {
+            "capability_id": capability_id,
+            "version": version,
+            "parent_version": current_version or None,
+            "candidate_id": candidate_id,
+            "generation": generation,
+            "epoch": epoch,
+            "risk_level": risk_level,
+            "gates_passed": sorted(passed),
+            "evaluator_verdict": "pass",
+            "fresh": fresh_record,
+            "transfer_metrics": transfer_metrics,
+            "promoted_at": time.time(),
+        }
+        new_doc = {
+            "capability_id": capability_id,
+            "current_version": version,
+            "versions": dict(recorded),
+        }
+        new_doc["versions"][str(version)] = record
+        _write_json_atomic(_capability_path(vdir, capability_id), new_doc)
+        _write_json_atomic(_epochs_path(vdir), {"epoch": epoch})
 
     promote_reasons = ["all gates passed"]
     try:
@@ -643,27 +673,30 @@ def set_current_version(capability_id, version, versions_dir=None,
     the receipt gains a ``"ledger_note"`` instead (QA-06 pattern).
     """
     vdir = _versions_dir(versions_dir)
-    doc = _load_capability_doc(vdir, capability_id)
-    if doc is None:
-        raise KeyError("unknown capability: %r" % (capability_id,))
-    try:
-        current = int(doc.get("current_version", 0))
-    except (TypeError, ValueError):
-        raise KeyError("capability %r has no current version"
-                       % (capability_id,))
-    if not isinstance(version, int) or isinstance(version, bool):
-        raise ValueError("version must be an integer")
-    if str(version) not in doc.get("versions", {}):
-        raise KeyError("version %r of %r was never promoted"
-                       % (version, capability_id))
-    if version >= current:
-        raise ValueError(
-            "rollback moves back only: %r is not below current %r"
-            % (version, current))
-    doc["current_version"] = version
-    _write_json_atomic(_capability_path(vdir, capability_id), doc)
+    with _PROMOTION_LOCK:
+        doc = _load_capability_doc(vdir, capability_id)
+        if doc is None:
+            raise KeyError("unknown capability: %r" % (capability_id,))
+        try:
+            current = int(doc.get("current_version", 0))
+        except (TypeError, ValueError):
+            raise KeyError("capability %r has no current version"
+                           % (capability_id,))
+        if not isinstance(version, int) or isinstance(version, bool):
+            raise ValueError("version must be an integer")
+        if str(version) not in doc.get("versions", {}):
+            raise KeyError("version %r of %r was never promoted"
+                           % (version, capability_id))
+        if version >= current:
+            raise ValueError(
+                "rollback moves back only: %r is not below current %r"
+                % (version, current))
+        epoch = _load_epoch(vdir) + 1
+        doc["current_version"] = version
+        _write_json_atomic(_capability_path(vdir, capability_id), doc)
+        _write_json_atomic(_epochs_path(vdir), {"epoch": epoch})
     receipt = {"capability_id": capability_id, "current_version": version,
-               "previous_version": current}
+               "previous_version": current, "epoch": epoch}
     if ledger is not None:
         try:
             _append_ledger(ledger, EVENT_ROLLED_BACK, None, capability_id,

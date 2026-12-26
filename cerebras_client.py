@@ -13,8 +13,33 @@ import os
 import sys
 import time
 
-from dotenv import load_dotenv
-from openai import OpenAI
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*_args, **_kwargs):
+        """Stdlib fallback: load key=value pairs from .env without overriding env."""
+        env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+        if not os.path.exists(env_path):
+            return False
+        try:
+            with open(env_path, "r", encoding="utf-8") as handle:
+                for raw in handle:
+                    line = raw.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k and k not in os.environ:
+                        os.environ[k] = v
+            return True
+        except OSError:
+            return False
+
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
 
 import s_expr
 
@@ -40,9 +65,14 @@ def get_api_key() -> str:
     return key
 
 
-def get_client() -> OpenAI:
+def get_client():
     """Shared OpenAI SDK client pointed at the Cerebras endpoint."""
     global _client
+    if OpenAI is None:
+        raise RuntimeError(
+            "Python package 'openai' is required for Cerebras calls "
+            "(install openai or use codex_client / GRAYGOO_PROVIDER=codex)"
+        )
     if _client is None:
         _client = OpenAI(api_key=get_api_key(), base_url=BASE_URL)
     return _client

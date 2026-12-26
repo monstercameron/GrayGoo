@@ -1,74 +1,36 @@
-# Roadmap
+# Roadmap & Current Status
 
-From plan.md §§78–79, 91–92 and todos.md.
+Tracks build phases from `plan.md` §§78–79, `memory.md` §35, and verified
+repository milestones. CI (`.github/workflows/ci.yml`) is the executable
+source of truth for offline gates.
 
-## Development phases (plan.md §78)
+## Completed Milestones (Verified)
 
-| Phase | Focus | Acceptance |
-|---|---|---|
-| 0 | Runtime spike: SBCL + Cerebras + child-process eval | Model synthesizes a function, child compiles and runs it |
-| 1 | Capability registry | Versions coexist, dispatch swaps safely, rollback works |
-| 2 | Rehearsal manager | Bad candidates can't touch runtime; stale rejected; crashes contained |
-| 3 | Trusted evaluator | Agent can't inspect hidden suite; promotion needs verdict |
-| 4 | Effect isolation | Failed candidates leave canonical state unchanged |
-| 5 | Procedural memory | Learned skill solves a later task without resynthesis |
-| 6 | Transfer promotion | One-off repairs don't auto-persist; TTL enforced |
-| 7 | Consolidation | Redundant capabilities retired without benchmark loss |
-| 8 | Policy evolution | Verified policy mutation without touching trust kernel |
-| 9 | Shadow production | Real-traffic shadow runs with no output/state impact |
+- **Core Lisp ASDF kernel & worker substrate:** `graygoo.asd` (25 `evo.*` packages), synchronized copy-on-write epoch dispatch (`src/kernel/dispatch.lisp`), write-once hashed capability registry (`src/capability/registry.lisp`), delta-enforcing transfer gate (`src/memory/transfer.lisp`), SBCL regression probes (`tests/lisp/`).
+- **Phase I — Prompt-Memory Baselines (honest null result):** Family A (43 tasks) baselines A/B/C/D, transfer-2 expansion, matched-rerun fast-path, repeat-stream caching/churn, and L1–L6 lesson experiments recorded (`documents/core-experiment-gate.md`, `documents/lesson-key-experiment.md`). Proved prompt-only memory does not flip novel-procedure transfer.
+- **Phase II — Executable Reuse, Composition & Precision:** Distilled Python capability engine (`execaps.py`, `distill.py`, `benchmarks/run_abcd.py`) proved **15/21** held-out tasks solved at **0 LLM calls** (3.6×–5.8× fewer calls, 2.1×–5.6× fewer tokens, 0 harmful reuse) across Family W & R (`documents/decisive-experiment.md`), veto-word precision blocked 3/3 adversarial traps (`documents/beyond-cache.md`), extended with concept-aware paraphrase matching and automatic sibling-pair discovery (`distill.discover_sibling_pairs`).
+- **Phase III — Interactive Agent, Proof-of-Doneness & Dashboard:** Autonomous Lisp tool & Web/CLI app builder (`agent_session.py`, `dashboard/`), warm tamper-evident SBCL server (`lispserver.py`), zero-token qualification (`qualify.py`), visitor checks (`acceptance.py`), independent Python oracles (`oracle.py`), user/held-out requirements (`requirements.py`), guarded rollback, provenance/repair auditing (`provenance.py`, `repairkinds.py`), and 2,400+ offline unit tests.
+- **Security & Trust-Boundary Hardening:**
+  - Fail-closed Win32 OS sandbox (`ossandbox.py`: Job Object + Low Integrity + Handle List) wired into `workers.py`, `lispserver.py`, `pool.py`, and `distill.py`.
+  - `distill.py` `io` restricted to `StringIO`-only proxy + allowlisted rehearsal env.
+  - `lispserver.py` lexically isolated wire stream + `*terminal-io*` redirection + `serious-condition` handling; `lispstyle.py` rejects host stream references.
+  - `s_expr.py` closes CL escaped-symbol (`|...|`, `\x`) and dispatch reader-macro (`#.`, `#|`, `#+`/`#-`, `#1=`) differentials against SBCL (#73).
+  - `promotion.py` enforces evaluator policy floors, thread-safe atomic commits, and monotonic rollback epochs.
+  - `qualify.py` `real_rows` preservation and `ToolRegistry` per-prompt call caching fixed and regression-tested.
 
-## Learning-layer phases (memory.md §35)
+## Active Open Milestones (Next High-Leverage Work)
 
-Bolt on only after event logging and basic mutation work:
+1. **Unify the Lisp runtime & executable-reuse engine:** Port `execaps.py` / `distill.py`'s verified reuse + composition + veto loop onto SBCL capabilities persisted via `promotion.py` / `src/capability/` so the Lisp runtime itself carries the decisive benchmark win.
+2. **Prove live sublinear library growth (`growth_sublinear`):** Wire `distill.discover_sibling_pairs()` → `distill.generalize_pair()` into automatic consolidation and verify shrinking capability-per-procedure ratio on expanding families.
+3. **Run prepared live experiments (requires API budget):**
+   - `autonomy_experiment.py` (5-arm kit/advice ablation across 4 unseen app domains).
+   - `app_economics.py` (Latin-square warm vs. cold cost trajectory to test whether $/function falls over time).
+   - Paraphrased live transfer benchmark confirming zero-LLM reuse outside verbatim prompt templates.
+4. **Close remaining OS sandbox & architecture gaps:**
+   - Outbound network containment (Win32 AppContainer) and Linux OS sandbox (`seccomp`/namespaces) so `ossandbox.py` enforces cross-platform isolation.
+   - Separate OS account / host isolation for `evaluator/hidden_cases.json`.
+   - Decompose `agent_session.py` (~6.3k lines) and `dashboard/agent.js` (~4.1k lines) into focused, independently tested modules and archive or wire remaining unused legacy modules.
 
-| Phase | Focus | Output |
-|---|---|---|
-| L1 | Capture | Trajectories, failure taxonomy, repair outcomes |
-| L2 | Manual lessons | Schema, 10–20 seeded lessons, retrieval, measured effect |
-| L3 | Automatic mining | Clustered failures → evidenced candidate lessons |
-| L4 | Replay validation | A/B replay; harmful rejected, useful promoted |
-| L5 | Consolidation | Merged principles, task-family playbooks |
-| L6 | Adaptive development | Learned context, test order, repair routing, escalation |
+## Post-v1 (Gated on Core Unification & Live Economics)
 
-## MVP scope (plan.md §79)
-
-In: pure/local-state capabilities, Cerebras generation, isolated SBCL
-workers, versioned registry, contracts, unit/property tests, rehearsal,
-promotion, rollback, procedural-memory reuse, basic transfer measurement.
-
-Out: schema self-migration, real external writes, payment/email effects,
-macro self-generation, recursive agents, policy self-modification.
-
-## Minimum convincing experiment (todos.md)
-
-```text
-SBCL + Cerebras/Qwen + isolated workers + versioned capabilities
-+ benchmark family + patch persistence + transfer testing + no-memory baseline
-```
-
-First end-to-end target (§92): novel goal → no capability → Qwen candidate
-→ worker compile → test fail → minimal counterexample → repair → pass →
-temporary patch → later related task reuses it → transfer succeeds → patch
-becomes skill → equivalent tasks run with zero model calls.
-
-## Current status (2026-10-05)
-
-Core machine built and tested: SBCL runtime + ASDF system loads (25
-`evo.*` packages); Cerebras client with structured S-expression output,
-cost/request tracking; Family A (35 tasks) with baselines A–D recorded
-(`documents/baseline-a.md`, `documents/baselines-bcd.md`); rehearsal
-workers with pool, fingerprints, timeouts; mutation pipeline with risk
-gates; promotion authority with mandatory hidden-test verdict;
-patch/skill memory with transfer promotion; learning layers L1–L6;
-adversarial report with sandbox hardening in progress. Full Python
-suite green (500+ tests), SBCL probes under `tests/lisp/`.
-Spend to date is well under $1 of the $50 budget.
-
-Next: close the remaining hardening/QA/learning-measurement items
-(see `todos.md` open boxes), then evaluate the core-experiment gate
-for post-v1 work.
-
-## Post-v1 (gated on core experiment succeeding)
-
-Shadow/canary, schema evolution, macro synthesis, recursive inference,
-policy self-improvement, A/B meta-learning, distributed rehearsal.
+Shadow traffic execution, canary rollouts, versioned schema migrations, macro synthesis, policy self-improvement, and distributed rehearsal workers.

@@ -97,10 +97,34 @@ _sbcl_version_lock = threading.Lock()
 
 
 def resolve_sbcl(sbcl_exe=None):
-    """Resolve the SBCL executable: explicit arg, env var, then default."""
+    """Resolve the SBCL executable: explicit arg, env var, PATH, or local install."""
     if sbcl_exe:
         return sbcl_exe
-    return os.environ.get(SBCL_ENV_VAR) or SBCL_EXE
+    env_exe = os.environ.get(SBCL_ENV_VAR)
+    if env_exe:
+        return env_exe
+    if os.path.exists(SBCL_EXE):
+        return SBCL_EXE
+    found = shutil.which("sbcl")
+    if found:
+        return found
+    local_root = os.path.join(os.environ.get("LOCALAPPDATA", ""), "sbcl-local")
+    if os.path.isdir(local_root):
+        try:
+            for entry in sorted(os.listdir(local_root), reverse=True):
+                cand = os.path.join(
+                    local_root, entry, "PFiles", "Steel Bank Common Lisp", "sbcl.exe"
+                )
+                if os.path.exists(cand):
+                    return cand
+        except OSError:
+            pass
+    for prog in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
+        if prog:
+            cand = os.path.join(prog, "Steel Bank Common Lisp", "sbcl.exe")
+            if os.path.exists(cand):
+                return cand
+    return SBCL_EXE
 
 
 def _sbcl_version(sbcl_exe):

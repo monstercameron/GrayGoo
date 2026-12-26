@@ -527,6 +527,10 @@ _RUN_QUOTED = re.compile(r"(?:'|\(\s*(?:quote|function)\s+)(" + _RUN_OPS + ")" +
 _FUNCALL_COMPUTED = re.compile(r"\(\s*(funcall|apply)\s*\(\s*(?!(?:lambda|function)" + _NAME_END + ")",
                                re.I)
 _COERCE_LAMBDA = re.compile(r"\(\s*coerce\s+['`]\(\s*lambda" + _NAME_END, re.I)
+_HOST_STREAM = re.compile(
+    r"(?<![^\s()'`,\"])(\*(?:terminal|debug|query)-io\*|\*standard-input\*)" + _NAME_END,
+    re.I,
+)
 _TOKEN = re.compile(r"[^\s()'`,\"]+")
 
 
@@ -698,6 +702,10 @@ def trust_problems(definition, reserved=()):
                  % escapes[0][:40])
     if rule5 is None and "#." in code:
         rule5 = "reader evaluation (#.) is not allowed"
+    if rule5 is None:
+        m = _HOST_STREAM.search(code)
+        if m:
+            rule5 = "it may not touch host stream %s" % m.group(1).lower()
     if rule5:
         out.append(rule5)
     return out

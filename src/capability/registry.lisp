@@ -82,6 +82,8 @@ version number (issues.md #53)."
             do (setf out (list* key value out)))
     (nreverse out)))
 
+(declaim (ftype (function (t) t) %register-capability-version))
+
 (defun derive-and-register-version (parent &rest overrides
                                     &key version &allow-other-keys)
   "Derive from PARENT and register the child atomically (issues.md #54).
@@ -126,7 +128,8 @@ DERIVE-VERSION. Returns the registered child struct."
 
 (defun find-capability-version (id version)
   "Return the record plist for ID at VERSION, or NIL when absent."
-  (gethash (cons id version) *registry*))
+  (with-registry-lock ()
+    (gethash (cons id version) *registry*)))
 
 (defun capability-versions (id)
   "Return the sorted list of registered versions for capability ID."
@@ -256,7 +259,8 @@ plists; every other field must already be printable (see SAVE-CAPABILITY)."
         (contract (evo.capability:capability-contract capability)))
     (list :format-version 1
           :id-name (symbol-name id)
-          :id-package (package-name (symbol-package id))
+          :id-package (let ((pkg (symbol-package id)))
+                        (if pkg (package-name pkg) nil))
           :version (evo.capability:capability-version capability)
           :parent-version
           (evo.capability:capability-parent-version capability)
@@ -285,9 +289,11 @@ plists; every other field must already be printable (see SAVE-CAPABILITY)."
 
 (defun reconstruct-id (name package-name)
   "Rebuild the capability-id symbol stored as NAME + PACKAGE-NAME.
-Keywords restore exactly; symbols whose package is missing at load
-time are interned in CL-USER."
-  (cond ((string= package-name "KEYWORD") (intern name :keyword))
+Keywords restore exactly; uninterned symbols (NIL package) restore via
+MAKE-SYMBOL; symbols whose package is missing at load time are interned
+in CL-USER."
+  (cond ((null package-name) (make-symbol name))
+        ((string= package-name "KEYWORD") (intern name :keyword))
         ((find-package package-name) (intern name package-name))
         (t (intern name :cl-user))))
 
@@ -305,12 +311,10 @@ loads with a warning and no verification; re-save to upgrade."
                  (expected (getf plist :content-hash)))
              (unless (and (stringp expected)
                           (string= expected (payload-hash payload)))
-               (error "Capability payload hash mismatch: file corrupt ~
-                       or tampered (issues.md #45)."))
+               (error "Capability payload hash mismatch: file corrupt or tampered (issues.md #45)."))
              (%plist->capability-v1 payload)))
           ((eql version 1)
-           (warn "Loading legacy v1 capability file without integrity ~
-                  hash; re-save to upgrade to v2.")
+           (warn "Loading legacy v1 capability file without integrity hash; re-save to upgrade to v2.")
            (%plist->capability-v1 plist))
           (t (error "Unsupported capability plist format: ~S." version)))))
 
@@ -373,8 +377,7 @@ a crash can leave a stray temp but never a half-written version."
     (when (probe-file path)
       (if (string= (%read-file-string path) bytes)
           (return-from save-capability path)
-          (error "Version file exists and differs: ~A is immutable ~
-                  (issues.md #43)." path)))
+          (error "Version file exists and differs: ~A is immutable (issues.md #43)." path)))
     (let ((tmp (make-pathname :name (format nil "~A-tmp-~D-~D"
                                             (pathname-name path)
                                             (get-universal-time)
@@ -406,14 +409,16 @@ and return the struct. Reading binds *READ-EVAL* to NIL."
   "Persist every registered capability struct under DIR.
 Entries whose record is not a capability struct are skipped.
 Returns the sorted list of pathnames written."
-  (let (paths)
-    (maphash (lambda (key value)
-               (declare (ignore key))
-               (let ((record (getf value :record)))
-                 (when (evo.capability:capability-p record)
-                   (push (save-capability record dir) paths))))
-             *registry*)
-    (sort paths #'string< :key #'namestring)))
+  (let (records)
+    (with-registry-lock ()
+      (maphash (lambda (key value)
+                 (declare (ignore key))
+                 (let ((record (getf value :record)))
+                   (when (evo.capability:capability-p record)
+                     (push record records))))
+               *registry*))
+    (sort (mapcar (lambda (record) (save-capability record dir)) records)
+          #'string< :key #'namestring)))
 
 (defun load-registry (&optional (dir *registry-data-dir*))
   "Reload every persisted capability file under DIR into the registry.

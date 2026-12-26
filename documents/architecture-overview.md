@@ -1,87 +1,58 @@
 # Architecture Overview
 
-Condensed from plan.md §§5–7, 10, 19–28. See the spec for full detail.
+Aligns the original specification (`plan.md` §§5–7, 10, 19–28) with the
+implemented repository layout so docs and code stay in sync.
 
-## Pipeline
+## Actual Runtime Topology (Three Cooperating Layers)
 
-```text
-GOAL → INTENT NORMALIZER → CAPABILITY SEARCH ─┬─ capability exists → deterministic path
-                                              └─ capability missing → CONTEXT COMPILER
-                                                  → CEREBRAS/QWEN → candidate Lisp AST
-                                                  → MUTATION CLASSIFIER → REHEARSAL ORCHESTRATOR
-                                                  → parallel workers (regression / fuzzing / differential / …)
-                                                  → TRUSTED EVALUATOR → PASS → registry → transfer gate
-                                                  → PROMOTION AUTHORITY → VERSIONED DISPATCH → LIVE RUNTIME
-```
+GrayGoo started as a Common Lisp runtime specification and evolved into a
+**Python control plane driving sandboxed SBCL workers**, alongside a
+**pure-Python executable-distillation benchmark engine** and a **Common Lisp
+ASDF reference kernel**:
 
-## Trust domains (plan.md §6)
+1. **Interactive Agent & Local Dashboard (Python → Sandboxed SBCL)**
+   - Control plane: `agent_session.py`, `dashboard/server.py`, `dashboard/agent.js` (zero-XSS DOM rendering, `127.0.0.1` loopback, secret redaction).
+   - Static & semantic gates: `s_expr.py` (rejects CL reader escapes `|...|`, `\x`, `#.`, `#|`, `#+`/`#-`, `#1=`), `risk.py` (R0–R6), `lispstyle.py` (purity, case, escaping, host-stream & trust lints), `oracle.py` (independent Python reference oracles, failure classes, near-miss detection).
+   - Sandboxed SBCL execution: `lispserver.py` (warm hex-framed SBCL with lexically captured wire stream, `*terminal-io*` redirection, randomized-package tamper detection, `serious-condition` catching) and `workers.py` (fresh read-all-before-compile SBCL workers), both started behind `ossandbox.py` with allowlisted env.
+   - Proof-of-doneness & app mounting: `qualify.py` (wiring, replay, state row shapes, evidence strength), `acceptance.py` (zero-token visitor/auth/CRUD checks), `interfaces.py`, `requirements.py` (user requirements + held-out integration tests), `mount.py` (SQLite-backed local app server), `webkit.py`, `provenance.py`, `repairkinds.py`.
+
+2. **Executable Capability Distillation & Composition Engine (Python)**
+   - `execaps.py` + `distill.py` + `benchmarks/run_abcd.py`: the engine behind GrayGoo's decisive A/B/C/D empirical results (Family R & Family W).
+   - Synthesizes pure Python `solve`/`applies` capabilities gated by AST validation (`StringIO`-only `io` proxy, no file/process/eval primitives) and rehearsed in `ossandbox.popen` with `-I` isolation and allowlisted env.
+   - Performs deterministic `SEQ`/`MAP` composition search, concept-aware paraphrase matching with literal veto-word precedence, and automatic sibling-pair discovery (`distill.discover_sibling_pairs`).
+
+3. **Core Research Pipeline, External Evaluator & Common Lisp Reference Kernel**
+   - `pipeline.py`, `promotion.py` (fail-closed policy floors, thread-safe atomic version/epoch persistence, monotonic rollback epochs), `evaluator/service.py` (separate subprocess hidden-case & metamorphic evaluator), `pool.py` (hardened persistent SBCL pool), `transfer.py`, `events.py`, `fingerprint.py`, `manifest.py`.
+   - `graygoo.asd` + `src/` (25 `evo.*` packages): `src/worker/worker.lisp` and `src/rehearsal/rehearsal.lisp` are loaded by Python workers; `src/kernel/dispatch.lisp` (synchronized versioned epoch dispatch with copy-on-write snapshots), `src/capability/registry.lisp` (locked write-once FNV-1a hashed persistence), and `src/memory/transfer.lisp` (delta-enforcing transfer gate) serve as the Lisp reference kernel verified by `tests/lisp/*.lisp`.
+
+## Trust Domains (plan.md §6)
 
 | Domain | Name | Contents | Mutable by agent? |
 |---|---|---|---|
-| A | Trusted Kernel | Dispatch, workers, permissions, ledger, promotion, credentials, rollback | No — external release only |
-| B | Active Application | Promoted capabilities, business logic, learned abstractions | Yes — via promotion |
-| C | Speculative Workers | Disposable SBCL processes running candidates | N/A — nothing canonical |
-| D | Evaluator | Hidden tests, property generators, thresholds, transfer eval | No — no write access |
+| A | Trusted Kernel | Dispatch, workers, OS sandbox, ledger, promotion, credentials, rollback | No — external release only |
+| B | Active Application | Promoted capabilities, tools, mounted app handlers | Yes — only after verification gates |
+| C | Speculative Workers | Disposable/warm SBCL or Python `-I` children behind `ossandbox.py` | N/A — never touches canonical state |
+| D | Evaluator & Oracles | Hidden suite (`evaluator/`), independent Python oracles (`oracle.py`), held-out checks | No — read-only / hidden from builder |
 
-The agent must not modify: promotion authority, evaluator, permission broker,
-resource governor, worker isolation, event ledger, credential broker, hidden
-benchmark store (§4.3).
+## OS Sandbox Posture (`ossandbox.py` & `manifest.py`)
 
-## Mutation risk levels (plan.md §7)
+- **Enforced on Windows (default `GRAYGOO_OS_SANDBOX=strict`, fail-closed):**
+  - Win32 Job Object (`KILL_ON_JOB_CLOSE`, `ActiveProcessLimit=1`, `ProcessMemoryLimit`, UI restrictions)
+  - Low Integrity token (`S-1-16-4096`) with Low-labelled `TEMP`/`TMP`
+  - Explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (stdio only) + allowlisted child environment
+- **Explicitly NOT enforced (`ossandbox.NOT_ENFORCED`):**
+  - Outbound network blocking (requires AppContainer / firewall rule)
+  - Reads of Medium-integrity user files (e.g. `.env` / `hidden_cases.json` on same OS account)
+  - Linux OS sandboxing (CI sets `GRAYGOO_OS_SANDBOX=permissive` on `ubuntu-latest`)
 
-| Level | Scope | Examples | Key extra gates |
-|---|---|---|---|
-| R0 | Pure function | Parsing, transform, ranking | Unit + property + perf |
-| R1 | Local mutable state | Cache, session | State-diff, replay |
-| R2 | Shared canonical state | Records, queues | Forked state, invariants |
-| R3 | Schema/API contract | Layout, serialization | Migration, compat, coexistence |
-| R4 | External effects | Network, email, payment, fs | Virtualization, dry-run, approval |
-| R5 | Agent policy | Retrieval, prompting, context | Offline benchmark, control group, hidden suite |
-| R6 | Kernel/evaluator | — | Prohibited in-process |
+## Mutation Risk Levels (plan.md §7)
 
-## Capability lifecycle (plan.md §§10, 31)
-
-```text
-PROPOSED → EPHEMERAL (task TTL) → PATCH (1–7d TTL) → SKILL (transfer-proven)
-→ PROCEDURAL FAMILY (generalized) → STABLE (indefinite) → DEPRECATED → RETIRED
-```
-
-Forgetting is default: unproven capabilities expire without real usage or
-transfer evidence.
-
-## Key mechanisms
-
-- **Generation fingerprints (§19):** every worker pins app/schema/capability/
-  runtime hashes; stale candidates must rebase and re-run.
-- **Epoch-based dispatch (§§26–27):** requests pin a dispatch epoch; old
-  versions drain before unloading; rollback moves a pointer.
-- **Autonomy gears (§17):** G0 no-model → G1 one-shot → G2 one repair →
-  G3 exploratory → G4 recursive (budgeted). Prefer the lowest gear.
-- **Green-stop (§18):** the harness, not the model, declares success and halts.
-- **Effect virtualization (§23):** rehearsal gets forked DB, overlay fs,
-  stubbed network, sinked email, simulated payments, virtual clock.
-- **Conditions/restarts (§34):** structured CL feedback (e.g. `rate-limited`
-  with `retry-after` / `reduce-batch` restarts) instead of full regeneration.
-
-## Advisory learning memory (memory.md)
-
-A second learning loop beside capability memory: lessons learn *how to
-develop*, capabilities learn *what to run*.
-
-```text
-EVENT LEDGER → EXPERIENCE MINER → LESSON SYNTHESIZER → candidate lesson
-→ REPLAY EVALUATOR → reject / promote → LESSON REGISTRY → retrieval
-→ CONTEXT COMPILER → QWEN
-```
-
-New packages: `evo.lesson lesson.mine lesson.registry lesson.retrieve
-lesson.replay lesson.consolidate lesson.playbook lesson.metrics`. Full
-digest in [learning-memory.md](learning-memory.md).
-
-## Module map (plan.md §§73–74)
-
-Packages: `evo.kernel dispatch capability contract intent registry events
-world context model cerebras worker rehearsal effects state schema
-eval-client promotion transfer memory consolidation policy metrics security
-recovery`. Evaluator lives outside the runtime (`evaluator/`), benchmarks
-under `benchmarks/`, storage is Postgres (+SQLite for dev).
+| Level | Scope | Key extra gates |
+|---|---|---|
+| R0 | Pure function | Isolated compile, unit + property + perf |
+| R1 | Local mutable state | State-diff, replay |
+| R2 | Shared canonical state | Forked state, invariants |
+| R3 | Schema/API contract | Migration, compat, coexistence |
+| R4 | External effects | Virtualization, dry-run, approval |
+| R5 | Agent policy | Offline benchmark, control group, hidden suite |
+| R6 | Kernel/evaluator | Promotion-forbidden in-process |

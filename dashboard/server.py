@@ -743,6 +743,12 @@ class Handler(BaseHTTPRequestHandler):
         status, payload = dispatch("POST", self.path, body, self.ctx)
         self._send_json(status, payload)
 
+    def do_PUT(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length > 0 else b""
+        status, payload = dispatch("PUT", self.path, body, self.ctx)
+        self._send_json(status, payload)
+
     def do_DELETE(self):
         status, payload = dispatch("DELETE", self.path, b"", self.ctx)
         self._send_json(status, payload)

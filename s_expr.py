@@ -162,6 +162,50 @@ def tokenize(text):
             tokens.append(
                 _Token("atom", _classify_atom(text[start:i], text, start), start)
             )
+        elif ch == "#" and text[i + 1:i + 2] in (".", "|", "+", "-", "=", "#"):
+            # Reject Common Lisp dispatch reader macros that cause a static
+            # parser vs. SBCL reader differential (issues.md #73): reader
+            # eval (#.), block comments (#|...|#), read-time conditionals
+            # (#+/#-), and circular/sharp-equal syntax (#=/##).
+            _fail(
+                f"disallowed reader macro '#{text[i + 1]}'",
+                text,
+                i,
+            )
+        elif ch == "#" and text[i + 1:i + 2].isdigit():
+            # Reject numeric dispatch reader macros such as #1= / #1#
+            # (circular structure syntax) and #16r / #2a dispatch forms.
+            j = i + 1
+            while j < n and text[j].isdigit():
+                j += 1
+            if j < n and text[j] in ("=", "#"):
+                _fail(
+                    f"disallowed circular reader macro '{text[i:j + 1]}'",
+                    text,
+                    i,
+                )
+            start = i
+            while i < n and text[i] not in " \t\r\n,();\"'":
+                if text[i] in ("|", "\\"):
+                    _fail(
+                        f"disallowed escaped symbol syntax '{text[i]}'",
+                        text,
+                        i,
+                    )
+                i += 1
+            word = text[start:i]
+            tokens.append(
+                _Token("atom", _classify_atom(word, text, start), start)
+            )
+        elif ch == "|" or ch == "\\":
+            # Reject CL vertical-bar (|OPEN|) and single-escape (\O\P\E\N)
+            # symbol syntax outside string/char literals so dangerous names
+            # cannot hide from static risk/sandbox classification (#73).
+            _fail(
+                f"disallowed escaped symbol syntax '{ch}'",
+                text,
+                i,
+            )
         elif ch == "'":
             # Quote sugar: 'x -> (quote x)
             tokens.append(_Token("quote", "'", i))
@@ -169,6 +213,12 @@ def tokenize(text):
         else:
             start = i
             while i < n and text[i] not in " \t\r\n,();\"'":
+                if text[i] in ("|", "\\"):
+                    _fail(
+                        f"disallowed escaped symbol syntax '{text[i]}'",
+                        text,
+                        i,
+                    )
                 i += 1
             word = text[start:i]
             tokens.append(

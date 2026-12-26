@@ -33,23 +33,45 @@ from __future__ import annotations
 import ast
 import io
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import execaps  # noqa: E402
+import ossandbox  # noqa: E402
 
 ALLOWED_IMPORTS = frozenset({"json", "re", "csv", "io", "math"})
+_ALLOWED_IO_NAMES = frozenset({"StringIO"})
 
 _FORBIDDEN_NAMES = frozenset({
     "eval", "exec", "open", "compile", "__import__", "globals",
     "locals", "vars", "dir", "input", "breakpoint", "exit", "quit",
-    "help", "memoryview", "bytearray",
+    "help", "memoryview", "bytearray", "getattr", "setattr", "delattr",
 })
+
+# File-I/O attributes on stdlib modules (notably ``io.open`` / ``io.FileIO``)
+# that would escape the pure-transform boundary if accessed via ``import io``.
+_FORBIDDEN_ATTRS = frozenset({
+    "open", "open_code", "FileIO", "BufferedReader", "BufferedWriter",
+    "BufferedRandom", "BufferedRWPair", "TextIOWrapper", "RawIOBase",
+    "BufferedIOBase", "IOBase", "TextIOBase",
+})
+
+# Only ``StringIO`` is exposed when candidate code imports ``io``.
+_SAFE_IO = types.SimpleNamespace(StringIO=io.StringIO)
+
+# Allowlisted environment variables for Python rehearsal children (no API keys
+# or host credentials are ever inherited).
+_REHEARSAL_ENV_ALLOWLIST = (
+    "SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "TEMP", "TMP",
+    "PYTHONIOENCODING", "PYTHONUTF8", "HOME", "LANG", "LC_ALL",
+)
 
 _REHEARSAL_TIMEOUT_S = 20
 
@@ -117,6 +139,12 @@ def gate_source(src, *, what="candidate"):
                                                          node.module))
             if any(a.name == "*" for a in node.names):
                 raise DistillError("%s uses star import" % what)
+            if root == "io":
+                for alias in node.names:
+                    if alias.name not in _ALLOWED_IO_NAMES:
+                        raise DistillError(
+                            "%s imports forbidden io symbol %r" % (
+                                what, alias.name))
         elif isinstance(node, (ast.ClassDef, ast.AsyncFunctionDef,
                                ast.AsyncFor, ast.AsyncWith,
                                ast.Global, ast.Nonlocal)):
@@ -128,8 +156,8 @@ def gate_source(src, *, what="candidate"):
                 raise DistillError("%s uses forbidden name %r" % (
                     what, node.id))
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("_"):
-                raise DistillError("%s touches private attribute %r" % (
+            if node.attr.startswith("_") or node.attr in _FORBIDDEN_ATTRS:
+                raise DistillError("%s touches forbidden attribute %r" % (
                     what, node.attr))
         elif isinstance(node, ast.Call):
             func = node.func
@@ -165,16 +193,18 @@ def gate_source(src, *, what="candidate"):
 
 
 _HARNESS_SRC = r'''
-import io
-import json
-import sys
-
-_ALLOWED = {"json": json}
-import re as _re
 import csv as _csv
+import io as _real_io
+import json
 import math as _math
-import io as _io
-_ALLOWED.update({"re": _re, "csv": _csv, "math": _math, "io": _io})
+import re as _re
+import sys
+import types as _types
+
+_SAFE_IO = _types.SimpleNamespace(StringIO=_real_io.StringIO)
+_ALLOWED = {
+    "json": json, "re": _re, "csv": _csv, "math": _math, "io": _SAFE_IO,
+}
 
 _SAFE = {
     "len": len, "str": str, "int": int, "float": float, "bool": bool,
@@ -190,10 +220,14 @@ _SAFE = {
 }
 
 
-def _safe_import(name, *args, **kwargs):
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     root = name.split(".")[0]
     if root not in _ALLOWED:
         raise ImportError("forbidden import %r" % (name,))
+    if root == "io" and fromlist:
+        for item in fromlist:
+            if item != "StringIO":
+                raise ImportError("forbidden io import %r" % (item,))
     return _ALLOWED[root]
 
 
@@ -205,7 +239,7 @@ def main():
     namespace = {"__builtins__": dict(_SAFE)}
     namespace.update(_ALLOWED)
     # Candidate print() must not corrupt the JSON protocol.
-    buf = io.StringIO()
+    buf = _real_io.StringIO()
     old = sys.stdout
     sys.stdout = buf
     try:
@@ -253,34 +287,63 @@ main()
 '''
 
 
-def rehearse(code, inputs, timeout=_REHEARSAL_TIMEOUT_S):
-    """Trial model code in a subprocess; return (outputs, flags, errors).
+def _rehearsal_env(env=None):
+    """Minimal allowlisted environment for Python rehearsal children."""
+    source = os.environ if env is None else env
+    cleaned = {}
+    for key in _REHEARSAL_ENV_ALLOWLIST:
+        val = source.get(key)
+        if val is not None:
+            cleaned[key] = val
+    cleaned.setdefault("PYTHONIOENCODING", "utf-8")
+    return cleaned
 
-    ``outputs[i]`` is the solve() result (None when applies() is
-    False); ``errors`` maps str(index) -> message for per-index
-    crashes. Raises :class:`DistillError` only on timeout, protocol
-    breach, or whole-batch failure. Inputs must be strings.
+
+def rehearse(code, inputs, timeout=_REHEARSAL_TIMEOUT_S):
+    """Trial model code in an isolated, OS-sandboxed subprocess.
+
+    Returns ``(outputs, flags, errors)`` where ``outputs[i]`` is the
+    solve() result (None when applies() is False) and ``errors`` maps
+    int index -> message for per-index crashes. Raises :class:`DistillError`
+    only on timeout, sandbox refusal, protocol breach, or whole-batch
+    failure. Inputs must be strings.
     """
-    payload = json.dumps({"code": code, "inputs": list(inputs)})
-    with tempfile.TemporaryDirectory(prefix="goo-rehearse-") as tmp:
-        harness = Path(tmp) / "harness.py"
-        harness.write_text(_HARNESS_SRC, encoding="utf-8")
+    payload = json.dumps({"code": code, "inputs": list(inputs)}).encode("utf-8")
+    try:
+        proc = ossandbox.popen(
+            [sys.executable, "-I", "-c", _HARNESS_SRC],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=_rehearsal_env())
+    except ossandbox.SandboxError as exc:
+        raise DistillError("rehearsal sandbox refused: %s" % exc) from exc
+    except OSError as exc:
+        raise DistillError("rehearsal spawn failed: %s" % exc) from exc
+    try:
         try:
-            proc = subprocess.run(
-                [sys.executable, str(harness)], input=payload,
-                capture_output=True, text=True, timeout=timeout)
+            stdout_b, stderr_b = proc.communicate(
+                input=payload, timeout=timeout)
         except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
             raise DistillError(
                 "rehearsal timed out after %ss (infinite loop?)" %
                 timeout)
-    if proc.returncode != 0:
+        returncode = proc.returncode
+    finally:
+        ossandbox.release(proc)
+    stdout = (stdout_b or b"").decode("utf-8", errors="replace")
+    stderr = (stderr_b or b"").decode("utf-8", errors="replace")
+    if returncode != 0:
         raise DistillError("rehearsal harness failed: %s" %
-                           (proc.stderr or proc.stdout)[-500:])
+                           (stderr or stdout)[-500:])
     try:
-        result = json.loads(proc.stdout)
+        result = json.loads(stdout)
     except ValueError:
         raise DistillError("rehearsal protocol breach: %r" %
-                           proc.stdout[-300:])
+                           stdout[-300:])
     if not result.get("ok"):
         raise DistillError("rehearsal error: %s" %
                            result.get("error", "?"))
@@ -791,11 +854,17 @@ def verify_code(code, task, negatives=None, gate=None, mode=None):
     return failures
 
 
-def _safe_import(name, *args, **kwargs):
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     root = name.split(".")[0]
     if root not in ALLOWED_IMPORTS:
         raise ImportError("forbidden import %r" % (name,))
-    return __import__(name, *args, **kwargs)
+    if root == "io":
+        if fromlist:
+            for item in fromlist:
+                if item not in _ALLOWED_IO_NAMES:
+                    raise ImportError("forbidden io import %r" % (item,))
+        return _SAFE_IO
+    return __import__(name, globals, locals, fromlist, level)
 
 
 def _exec_trusted(code, what):
@@ -908,12 +977,89 @@ def mine_vetoes(cap, harmed_task, safe_tasks):
     for word in sorted(_task_words(harmed_task)):
         if len(word) < _MIN_VETO_LEN or word in _VETO_STOPWORDS:
             continue
-        if execaps.sig_word_hits((word,), safe_words)[word] is not None:
+        if execaps.sig_word_hits(
+                (word,), safe_words, allow_synonyms=False)[word] is not None:
             continue
-        if execaps.sig_word_hits((word,), claimed)[word] is not None:
+        if execaps.sig_word_hits(
+                (word,), claimed, allow_synonyms=False)[word] is not None:
             continue
         vetoes.add(word)
     return vetoes
+
+
+def discover_sibling_pairs(caps, tasks_by_id=None, min_overlap=0.35):
+    """Automatically detect candidate sibling capability pairs for collapse.
+
+    Scans unparameterized capabilities sharing ``category``, ``input_types``,
+    and ``output_types`` whose signature/prompt overlap meets ``min_overlap``
+    and whose distinguishing vocabulary is non-empty (meaning one parameterized
+    abstraction could replace both procedures, driving sublinear library
+    growth per plan.md §2/§67).
+
+    Returns a deterministic list of candidate dicts ordered by descending
+    overlap, then ``(cap_a, cap_b)`` id. Pure offline computation — zero
+    model calls.
+    """
+    tasks_by_id = tasks_by_id or {}
+    ordered = sorted(
+        (c for c in caps if getattr(c, "params", None) is None),
+        key=lambda c: c.id,
+    )
+
+    def _vocab(cap):
+        words = set(cap.prompt_keywords)
+        src = tasks_by_id.get(cap.source_task)
+        if src is not None:
+            words.update(_task_words(src))
+        return words
+
+    def _discriminators(mine, other):
+        out = []
+        for word in sorted(mine):
+            if len(word) < _MIN_VETO_LEN or word in _VETO_STOPWORDS:
+                continue
+            if execaps.sig_word_hits(
+                    (word,), other, allow_synonyms=False)[word] is None:
+                out.append(word)
+        return out
+
+    pairs = []
+    for i, cap_a in enumerate(ordered):
+        for cap_b in ordered[i + 1:]:
+            if cap_a.category != cap_b.category:
+                continue
+            if (cap_a.descriptor.input_types != cap_b.descriptor.input_types
+                    or cap_a.descriptor.output_types
+                    != cap_b.descriptor.output_types):
+                continue
+            kw_a = set(cap_a.prompt_keywords)
+            kw_b = set(cap_b.prompt_keywords)
+            if not kw_a or not kw_b:
+                continue
+            ab = execaps.sig_overlap(kw_a, kw_b)
+            ba = execaps.sig_overlap(kw_b, kw_a)
+            overlap = 0.5 * (ab + ba)
+            if overlap < min_overlap:
+                continue
+            vocab_a = _vocab(cap_a)
+            vocab_b = _vocab(cap_b)
+            only_a = _discriminators(vocab_a, vocab_b)
+            only_b = _discriminators(vocab_b, vocab_a)
+            if not only_a and not only_b:
+                continue
+            pairs.append({
+                "cap_a": cap_a.id,
+                "cap_b": cap_b.id,
+                "category": cap_a.category,
+                "input_types": list(cap_a.descriptor.input_types),
+                "output_types": list(cap_a.descriptor.output_types),
+                "overlap": round(overlap, 4),
+                "only_a": only_a,
+                "only_b": only_b,
+                "suggested_alt_triggers": only_b[:4] or only_a[:4],
+            })
+    pairs.sort(key=lambda row: (-row["overlap"], row["cap_a"], row["cap_b"]))
+    return pairs
 
 
 def consolidate(caps, tasks):
@@ -1050,6 +1196,20 @@ def cerebras_generate(prompt, max_tokens=2048, temperature=0.2):
     return result["text"] or "", usage
 
 
+def codex_generate(prompt, max_tokens=2048, temperature=0.2):
+    """Live local Codex CLI call returning (text, usage)."""
+    import codex_client  # deferred: stdlib-only local CLI client
+    result = codex_client.generate(
+        prompt, system=_SYNTH_SYSTEM, max_tokens=max_tokens,
+        temperature=temperature, reasoning_effort="low")
+    usage = {"input_tokens": result.get("input_tokens") or 0,
+             "output_tokens": result.get("output_tokens") or 0,
+             "latency_ms": result.get("latency_ms") or 0.0,
+             "cost_usd": result.get("cost_usd") or 0.0,
+             "model": result.get("model")}
+    return result["text"] or "", usage
+
+
 def fake_generate(responses):
     """Deterministic generate() from {task_id: [texts]} (tests)."""
     counts = {}
@@ -1143,7 +1303,7 @@ def main(argv=None):
     parser.add_argument("--split", default="exposure")
     parser.add_argument("--ids", default=None,
                         help="comma-separated task ids to distill")
-    parser.add_argument("--adapter", choices=("cerebras", "fake"),
+    parser.add_argument("--adapter", choices=("cerebras", "codex", "fake"),
                         default="cerebras")
     parser.add_argument("--fake", default=None,
                         help="JSON {task_id: [response texts]} for --adapter fake")
@@ -1177,6 +1337,8 @@ def main(argv=None):
             encoding="utf-8"))
         # Prompts carry "Task <id>:" so the fake routes per task.
         generate = fake_generate(responses)
+    elif args.adapter == "codex":
+        generate = codex_generate
     else:
         generate = cerebras_generate
     report = distill_run(

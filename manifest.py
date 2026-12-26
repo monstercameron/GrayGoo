@@ -153,17 +153,45 @@ def _model_info():
 
 
 def _sandbox_info():
-    # Declared posture, kept in sync with sandbox.py / worker.lisp /
-    # documents/adversarial-report.md. OS enforcement is NOT present;
-    # this section exists so the manifest cannot silently claim more.
+    # Declared posture, queried directly from ossandbox.py and kept in sync
+    # with sandbox.py / worker.lisp / documents/adversarial-report.md.
+    sys.path.insert(0, REPO_ROOT)
+    try:
+        import ossandbox
+        avail, reason = ossandbox.available()
+        st = ossandbox.status()
+        mode = st["mode"]
+        mechanisms = list(ossandbox.MECHANISMS) if avail else []
+        not_enforced = list(st["not_enforced"])
+    except Exception as exc:  # noqa: BLE001
+        avail, reason, mode, mechanisms, not_enforced = (
+            False, "%s: %s" % (type(exc).__name__, exc), "unavailable", [], [])
+    finally:
+        try:
+            sys.path.remove(REPO_ROOT)
+        except ValueError:
+            pass
+    enforced = bool(avail and mode != "off")
+    layers = [
+        "risk.py static gates",
+        "sandbox.py prelude deny",
+        "worker.lisp in-image sandbox",
+        "effects.py harness",
+        "sanitized worker env",
+    ]
+    if enforced:
+        layers.append("ossandbox.py Win32 OS boundary (%s)" % ", ".join(mechanisms))
     return {
-        "os_enforcement": False,
+        "os_enforcement": enforced,
+        "os_mode": mode,
+        "os_reason": reason,
         "same_user": True,
-        "job_objects": False,
+        "job_objects": bool(enforced and "job-object" in mechanisms),
+        "low_integrity": bool(enforced and "low-integrity" in mechanisms),
+        "handle_list": bool(enforced and "handle-list" in mechanisms),
         "containers": False,
-        "layers": ["risk.py static gates", "sandbox.py prelude deny",
-                   "worker.lisp in-image sandbox", "effects.py harness",
-                   "sanitized worker env"],
+        "not_enforced": not_enforced,
+        "layers": layers,
     }
 
 

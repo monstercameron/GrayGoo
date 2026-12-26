@@ -179,6 +179,45 @@ class CerebrasAdapter(ModelAdapter):
         return str(result)
 
 
+class CodexAdapter(ModelAdapter):
+    """Live local Codex CLI adapter (stdlib-only, no API key required)."""
+
+    name = "codex"
+
+    def __init__(self, max_tokens: int = 256):
+        self.max_tokens = max_tokens
+        self.history = []
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import codex_client  # noqa: E402
+        ok, info = codex_client.available()
+        if not ok:
+            raise RuntimeError(f"codex adapter unavailable: {info}")
+        self._generate = codex_client.generate
+
+    def solve(self, task: dict, check_index: int, check_input: str) -> str:
+        result = self._generate(
+            check_input,
+            system=task["prompt"],
+            max_tokens=self.max_tokens,
+            temperature=0.0,
+            reasoning_effort="low",
+        )
+        self.history.append(
+            {
+                "input_tokens": result.get("input_tokens"),
+                "output_tokens": result.get("output_tokens"),
+                "latency_ms": result.get("latency_ms"),
+                "cost_usd": result.get("cost_usd"),
+                "request_id": result.get("request_id"),
+                "model": result.get("model"),
+                "finish_reason": result.get("finish_reason"),
+            }
+        )
+        return result.get("text", "") or ""
+
+
 def strip_code_fences(text: str) -> tuple:
     """Remove exactly one pair of ```json...``` fences from model output.
 
@@ -383,7 +422,7 @@ def main(argv=None) -> int:
         default=str(Path(__file__).resolve().parent / "family-a"),
         help="directory of task JSON files",
     )
-    parser.add_argument("--adapter", choices=("stub", "cerebras"), default="stub")
+    parser.add_argument("--adapter", choices=("stub", "cerebras", "codex"), default="stub")
     parser.add_argument(
         "--recorded",
         default=None,
@@ -435,6 +474,8 @@ def main(argv=None) -> int:
             print("--recorded FILE is required with --adapter stub", file=sys.stderr)
             return 2
         adapter = StubAdapter(Path(args.recorded))
+    elif args.adapter == "codex":
+        adapter = CodexAdapter(max_tokens=args.max_tokens)
     else:
         adapter = CerebrasAdapter(max_tokens=args.max_tokens)
     print(f"adapter: {adapter.name}  tasks: {len(tasks)}")

@@ -58,8 +58,8 @@ the coordinator approves.")
 (define-condition schema-evolution-disabled (error)
   ((migration :initarg :migration :reader disabled-migration))
   (:report (lambda (condition stream)
-             (format stream "Schema evolution is disabled; refusing ~S. ~
-See EVO.SCHEMA:SCHEMA-EVOLUTION-DISABLED."
+             (format stream
+                     "Schema evolution is disabled; refusing ~S. See EVO.SCHEMA:SCHEMA-EVOLUTION-DISABLED."
                      (disabled-migration condition)))))
 
 (defstruct (migration

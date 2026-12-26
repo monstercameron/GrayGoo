@@ -44,9 +44,10 @@ _LOOP = r"""
     (dotimes (i (length octets))
       (setf (aref octets i) (parse-integer hex :start (* 2 i) :end (+ 2 (* 2 i)) :radix 16)))
     (sb-ext:octets-to-string octets :external-format :utf-8)))
-(defun gg-reply (tag text printed)
-  (format *terminal-io* "GGR ~a ~a ~a~%" tag (gg-hex text) (gg-hex printed))
-  (finish-output *terminal-io*))
+(let ((gg-wire *terminal-io*))
+  (defun gg-reply (tag text printed)
+    (format gg-wire "GGR ~a ~a ~a~%" tag (gg-hex text) (gg-hex printed))
+    (finish-output gg-wire)))
 (defun gg-serve ()
   (gg-reply (if *gg-load-error* "err" "ok") (or *gg-load-error* "ready") "")
   (loop
@@ -55,12 +56,18 @@ _LOOP = r"""
       (let ((out (make-string-output-stream)))
         (handler-case
             (let* ((form (let ((*read-eval* nil)) (read-from-string (gg-unhex line))))
-                   (value (let ((*standard-output* out)) (eval form))))
+                   (value (let ((*standard-output* out)
+                                (*error-output* out)
+                                (*trace-output* out)
+                                (*debug-io* out)
+                                (*query-io* out)
+                                (*terminal-io* out))
+                            (eval form))))
               (gg-reply "ok"
                         (let ((*print-pretty* nil) (*print-length* nil) (*print-level* nil))
                           (prin1-to-string value))
                         (get-output-stream-string out)))
-          (error (c)
+          (serious-condition (c)
             (gg-reply "err" (princ-to-string c) (get-output-stream-string out))))))))
 """
 

@@ -551,7 +551,7 @@ def run_arm(arm, tasks, make_inner, out_root, tasks_dir=None,
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Canonical A/B/C/D")
     parser.add_argument("--tasks", default=str(_HERE / "family-r"))
-    parser.add_argument("--adapter", choices=("stub", "cerebras"),
+    parser.add_argument("--adapter", choices=("stub", "cerebras", "codex"),
                         default="stub")
     parser.add_argument("--recorded", default=None,
                         help="stub recorded file "
@@ -600,6 +600,8 @@ def main(argv=None):
     def make_inner():
         if args.adapter == "stub":
             return CountingStub(recorded)
+        if args.adapter == "codex":
+            return runner.CodexAdapter(max_tokens=args.max_tokens)
         return runner.CerebrasAdapter(max_tokens=args.max_tokens)
 
     out_root = Path(args.artifacts)

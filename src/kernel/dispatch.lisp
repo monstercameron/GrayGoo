@@ -31,11 +31,11 @@
 ;;; Each cell maps a capability-id to an immutable version list (entries are
 ;;; added, never removed) plus a current pointer naming the live version.
 
-(defvar *cells* (make-hash-table :test 'eq)
+(defvar *cells* (make-hash-table :test 'eq :synchronized t)
   "Capability name -> (version -> function) table.
 Versions are immutable once registered: added, never removed.")
 
-(defvar *current-versions* (make-hash-table :test 'eq)
+(defvar *current-versions* (make-hash-table :test 'eq :synchronized t)
   "Capability name -> currently dispatched version (the live pointer).")
 
 ;;; --- Epochs ---------------------------------------------------------
@@ -48,17 +48,17 @@ Versions are immutable once registered: added, never removed.")
 (defvar *latest-epoch* 1
   "Newest published dispatch epoch. Bumped by every promotion/rollback.")
 
-(defvar *epoch-snapshots* (make-hash-table :test 'eql)
+(defvar *epoch-snapshots* (make-hash-table :test 'eql :synchronized t)
   "Epoch -> snapshot table of capability name -> version.")
 
-(defvar *epoch-pins* (make-hash-table :test 'eql)
+(defvar *epoch-pins* (make-hash-table :test 'eql :synchronized t)
   "Epoch -> count of live requests pinned to it (see WITH-EPOCH).")
 
 (defvar *current-epoch* nil
   "Dynamically bound request epoch (plan.md §27), or NIL for \"latest\".")
 
 (unless (gethash 1 *epoch-snapshots*)
-  (setf (gethash 1 *epoch-snapshots*) (make-hash-table :test 'eq)))
+  (setf (gethash 1 *epoch-snapshots*) (make-hash-table :test 'eq :synchronized t)))
 
 (defun latest-epoch ()
   "Return the newest published dispatch epoch."
@@ -118,14 +118,20 @@ Re-registering an existing version is an error: versions are immutable."
   (with-dispatch-lock ()
     (let ((versions (or (gethash name *cells*)
                         (setf (gethash name *cells*)
-                              (make-hash-table :test 'eql)))))
+                              (make-hash-table :test 'eql :synchronized t)))))
       (when (nth-value 1 (gethash version versions))
         (error "Version ~S of capability ~S is already registered (immutable)."
                version name))
       (setf (gethash version versions) function)
       (unless (nth-value 1 (gethash name *current-versions*))
         (setf (gethash name *current-versions*) version)
-        (setf (gethash name (%snapshot *latest-epoch*)) version))
+        ;; Copy-on-write snapshot replacement so lock-free readers on the
+        ;; previous snapshot table never observe concurrent mutation.
+        (let ((copy (make-hash-table :test 'eq :synchronized t)))
+          (maphash (lambda (k v) (setf (gethash k copy) v))
+                   (%snapshot *latest-epoch*))
+          (setf (gethash name copy) version)
+          (setf (gethash *latest-epoch* *epoch-snapshots*) copy)))
       version)))
 
 (defun capability-versions (name)
@@ -150,7 +156,7 @@ they resolved before; never deletes any version."
     (let ((versions (gethash name *cells*)))
       (unless (and versions (nth-value 1 (gethash version versions)))
         (error "No such version ~S of capability ~S." version name)))
-    (let ((snapshot (make-hash-table :test 'eq))
+    (let ((snapshot (make-hash-table :test 'eq :synchronized t))
           (new-epoch (1+ *latest-epoch*)))
       (maphash (lambda (k v) (setf (gethash k snapshot) v))
                (%snapshot *latest-epoch*))

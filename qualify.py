@@ -1039,10 +1039,10 @@ def qualify(tools, planned_built=(), smoke_ok=None, accept=None, iface=(), reqs=
             "visitor", "The app works when tried like a visitor", False if failed else (True if passed >= 2 else None),
             "%d checks failed: %s" % (failed, "; ".join(accept.get("failed_labels") or [])[:300]) if failed
             else "%d checks passed" % passed if passed >= 2 else "too little could be tried to say"))
-    real = [p for p in iface if p.get("kind") != "unrouted-handler"]
+    fit_issues = [p for p in iface if p.get("kind") != "unrouted-handler"]
     if is_app:
-        proofs.append(_proof("fit", "The saved functions fit together", not real,
-                             "; ".join(p.get("detail", "") for p in real[:3]) if real else "no mismatch found"))
+        proofs.append(_proof("fit", "The saved functions fit together", not fit_issues,
+                             "; ".join(p.get("detail", "") for p in fit_issues[:3]) if fit_issues else "no mismatch found"))
     if reqs is not None and reqs.get("total"):
         unmet, unchecked = int(reqs.get("unmet") or 0), int(reqs.get("unchecked") or 0)
         proofs.append(_proof(
